@@ -1,4 +1,5 @@
 const express = require("express");
+const { rateLimit } = require("express-rate-limit");
 const pool = require("../db/pool");
 
 const router = express.Router();
@@ -9,8 +10,19 @@ const validDecisions = new Set([
     "dismiss"
 ]);
 
+const MAX_NOTES_LENGTH = 2000;
+
+// Every decision is a new row in the database, so each visitor gets 60 per 15 minutes.
+const decisionLimit = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 60,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    message: { error: "Too many decisions. Try again in a few minutes." }
+});
+
 // POST /api/problems/:id/decision
-router.post("/:id/decision", async (req, res) => {
+router.post("/:id/decision", decisionLimit, async (req, res) => {
     try {
         const { id } = req.params;
         const { decision, notes } = req.body ?? {};
@@ -23,10 +35,10 @@ router.post("/:id/decision", async (req, res) => {
 
         if (
             notes !== undefined &&
-            typeof notes !== "string"
+            (typeof notes !== "string" || notes.length > MAX_NOTES_LENGTH)
         ) {
             return res.status(400).json({
-                error: "Notes must be a string"
+                error: `Notes must be text of at most ${MAX_NOTES_LENGTH} characters`
             });
         }
 

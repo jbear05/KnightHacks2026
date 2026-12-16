@@ -1,4 +1,5 @@
 const express = require("express");
+const { setTimeout: sleep } = require("node:timers/promises");
 const pool = require("../db/pool");
 
 const router = express.Router();
@@ -13,7 +14,34 @@ const EVENT_ORDER = {
     MISSION_COMPLETED: 3
 };
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// An open replay holds a connection for as long as the mission lasts, so cap
+// how many can be open per visitor and in total.
+const MAX_STREAMS_PER_IP = 5;
+const MAX_STREAMS_TOTAL = 100;
+const streamsByIp = new Map();
+let streamsTotal = 0;
+
+/** Takes a stream slot for this request, given back when the response closes. False when none is free. */
+function claimStreamSlot(req, res) {
+    const ip = req.ip;
+    const open = streamsByIp.get(ip) ?? 0;
+
+    if (open >= MAX_STREAMS_PER_IP || streamsTotal >= MAX_STREAMS_TOTAL) {
+        return false;
+    }
+
+    streamsByIp.set(ip, open + 1);
+    streamsTotal++;
+
+    res.once("close", () => {
+        streamsTotal--;
+        const left = streamsByIp.get(ip) - 1;
+        if (left > 0) streamsByIp.set(ip, left);
+        else streamsByIp.delete(ip);
+    });
+
+    return true;
+}
 
 function sendEvent(res, event, name = null) {
     if (name) {
@@ -43,6 +71,12 @@ router.get("/", async (req, res) => {
     if (from !== undefined && typeof from !== "string") {
         return res.status(400).json({
             error: "Invalid starting event ID"
+        });
+    }
+
+    if (!claimStreamSlot(req, res)) {
+        return res.status(429).json({
+            error: "Too many replays open. Close one and try again."
         });
     }
 
@@ -127,9 +161,13 @@ router.get("/", async (req, res) => {
         res.flushHeaders();
 
         let disconnected = false;
+        // Ends a pending wait as soon as the viewer leaves, instead of
+        // holding the replay in memory until the next event is due.
+        const stop = new AbortController();
 
         res.on("close", () => {
             disconnected = true;
+            stop.abort();
         });
 
         let previousTimestamp = null;
@@ -150,7 +188,7 @@ router.get("/", async (req, res) => {
                 );
 
                 if (delay > 0) {
-                    await sleep(delay);
+                    await sleep(delay, undefined, { signal: stop.signal });
                 }
             }
 
@@ -203,6 +241,9 @@ router.get("/", async (req, res) => {
         }
 
     } catch (error) {
+        // The viewer left mid-wait; the response is already closed.
+        if (error.name === "AbortError") return;
+
         console.error("Replay error:", error);
 
         if (!res.headersSent) {
