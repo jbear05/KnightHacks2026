@@ -60,10 +60,17 @@ describe("POST /api/problems/:id/decision", () => {
     expect(res.status).toBe(200);
   });
 
-  it("rejects request bodies over 10 KB", async () => {
+  it("rejects request bodies over 10 KB with a JSON error", async () => {
     const res = await decide({ decision: "watch", padding: "x".repeat(20_000) }, nextIp());
     expect(res.status).toBe(413);
+    expect(await res.json()).toEqual({ error: expect.any(String) });
     expect(query).not.toHaveBeenCalled();
+  });
+
+  it("keeps only the latest 20 decisions per problem", async () => {
+    await decide({ decision: "watch" }, nextIp());
+    const prune = query.mock.calls.find(([sql]) => /DELETE FROM operator_decisions/.test(sql));
+    expect(prune?.[1]).toEqual(["A1", 20]);
   });
 
   it("allows 60 decisions per 15 minutes from one address, then answers 429", async () => {
@@ -71,6 +78,12 @@ describe("POST /api/problems/:id/decision", () => {
     for (let i = 0; i < 60; i++) expect((await decide({ decision: "watch" }, ip)).status).toBe(200);
     expect((await decide({ decision: "watch" }, ip)).status).toBe(429);
     expect((await decide({ decision: "watch" }, nextIp())).status).toBe(200);
+  });
+
+  it("can't be reset by adding a made-up address in front of X-Forwarded-For", async () => {
+    const ip = nextIp();
+    for (let i = 0; i < 60; i++) expect((await decide({ decision: "watch" }, `198.51.100.${i}, ${ip}`)).status).toBe(200);
+    expect((await decide({ decision: "watch" }, `192.0.2.1, ${ip}`)).status).toBe(429);
   });
 });
 
@@ -128,6 +141,47 @@ describe("GET /api/replay", () => {
 
     opened.splice(0).forEach((res) => res.destroy());
     await sleep(100);
+  });
+
+  it("counts IPv6 addresses in one /56 network as one visitor", async () => {
+    const streams = await Promise.all(Array.from({ length: 5 }, (_, i) => openReplay(`2001:db8:0:1::${i + 1}`)));
+    streams.forEach((res) => expect(res.statusCode).toBe(200));
+    expect((await openReplay("2001:db8:0:2::1")).statusCode).toBe(429);
+
+    opened.splice(0).forEach((res) => res.destroy());
+    await sleep(100);
+  });
+
+  it("frees the slot when a replay ends in an error", async () => {
+    query.mockResolvedValue({ rows: [] }); // no such mission
+    const ip = nextIp();
+    for (let i = 0; i < 6; i++) expect((await openReplay(ip)).statusCode).toBe(404);
+  });
+
+  it("stops a replay whose viewer left while it was loading", async () => {
+    query.mockImplementation(async (sql: string) => {
+      if (sql.includes("FROM missions")) {
+        await sleep(150);
+        return { rows: [{ mission_id: "M1" }] };
+      }
+      if (sql.includes("FROM replay_events"))
+        return {
+          rows: [0, 1, 2].map((i) => ({
+            event_id: `E${i}`, mission_id: "M1", timestamp: `2026-01-01T00:00:0${i}`, event_type: "ACTION_STARTED", details: {},
+          })),
+        };
+      return { rows: [] };
+    });
+    const write = vi.spyOn(http.ServerResponse.prototype, "write");
+
+    const req = http.get(`${base}/api/replay?mission=M1&speed=10`, { headers: { "x-forwarded-for": nextIp() } });
+    req.on("error", () => {});
+    await sleep(50);
+    req.destroy();
+    await sleep(500);
+
+    expect(write).not.toHaveBeenCalled();
+    write.mockRestore();
   });
 
   it("allows 100 open replays in total, then refuses more", async () => {

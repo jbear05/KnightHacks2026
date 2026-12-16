@@ -74,6 +74,15 @@ app.use((req, res) => {
     });
 });
 
+// Client mistakes such as an oversized or malformed JSON body: a short JSON
+// answer instead of Express's HTML page and a logged stack trace.
+app.use((err, req, res, next) => {
+    if (err.expose && err.status < 500) {
+        return res.status(err.status).json({ error: err.message });
+    }
+    next(err);
+});
+
 // Start server when run directly (`node src/app.js`); tests require the app without a port.
 if (require.main === module) {
     const PORT = process.env.PORT || 3001;
