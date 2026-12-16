@@ -26,6 +26,8 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npx tsc --noEmit
+      # backend/test runs with the root vitest and needs the backend's packages
+      - run: npm ci --prefix backend
       - run: npm test
       - run: npm run build
 

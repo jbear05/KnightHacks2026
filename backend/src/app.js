@@ -1,5 +1,6 @@
 const express = require("express");
 const cors = require("cors");
+const { rateLimit } = require("express-rate-limit");
 const pool = require("./db/pool");
 
 const missionRoutes = require("./routes/missions");
@@ -11,9 +12,22 @@ const replayRoutes = require("./routes/replay");
 
 const app = express();
 
+// Railway's proxy puts the visitor's address in X-Forwarded-For. Trust that one
+// hop so each visitor gets their own rate-limit count instead of sharing the proxy's.
+app.set("trust proxy", 1);
+
 // Middleware
 app.use(cors());
-app.use(express.json());
+// Counted before the body is read, so a flood is refused before it reaches Neon.
+app.use("/api", rateLimit({
+    windowMs: 60 * 1000,
+    limit: 300,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    message: { error: "Too many requests. Try again in a minute." }
+}));
+// The API only takes small JSON bodies (a decision and short notes).
+app.use(express.json({ limit: "10kb" }));
 
 // Basic server health check
 app.get("/", (req, res) => {
@@ -60,9 +74,22 @@ app.use((req, res) => {
     });
 });
 
-// Start server
-const PORT = process.env.PORT || 3001;
-
-app.listen(PORT, () => {
-    console.log(`Watchdog API running on port ${PORT}`);
+// Client mistakes such as an oversized or malformed JSON body: a short JSON
+// answer instead of Express's HTML page and a logged stack trace.
+app.use((err, req, res, next) => {
+    if (err.expose && err.status < 500) {
+        return res.status(err.status).json({ error: err.message });
+    }
+    next(err);
 });
+
+// Start server when run directly (`node src/app.js`); tests require the app without a port.
+if (require.main === module) {
+    const PORT = process.env.PORT || 3001;
+
+    app.listen(PORT, () => {
+        console.log(`Watchdog API running on port ${PORT}`);
+    });
+}
+
+module.exports = app;

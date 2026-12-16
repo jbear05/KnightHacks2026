@@ -1,4 +1,6 @@
 const express = require("express");
+const { ipKeyGenerator } = require("express-rate-limit");
+const { setTimeout: sleep } = require("node:timers/promises");
 const pool = require("../db/pool");
 
 const router = express.Router();
@@ -13,7 +15,35 @@ const EVENT_ORDER = {
     MISSION_COMPLETED: 3
 };
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// An open replay holds a connection for as long as the mission lasts, so cap
+// how many can be open per visitor and in total.
+const MAX_STREAMS_PER_IP = 5;
+const MAX_STREAMS_TOTAL = 100;
+const streamsByIp = new Map();
+let streamsTotal = 0;
+
+/** Takes a stream slot for this request, given back when the response closes. False when none is free. */
+function claimStreamSlot(req, res) {
+    // IPv6 visitors are counted per /56 network, as the rate limiter does
+    const ip = ipKeyGenerator(req.ip);
+    const open = streamsByIp.get(ip) ?? 0;
+
+    if (open >= MAX_STREAMS_PER_IP || streamsTotal >= MAX_STREAMS_TOTAL) {
+        return false;
+    }
+
+    streamsByIp.set(ip, open + 1);
+    streamsTotal++;
+
+    res.once("close", () => {
+        streamsTotal--;
+        const left = streamsByIp.get(ip) - 1;
+        if (left > 0) streamsByIp.set(ip, left);
+        else streamsByIp.delete(ip);
+    });
+
+    return true;
+}
 
 function sendEvent(res, event, name = null) {
     if (name) {
@@ -45,6 +75,16 @@ router.get("/", async (req, res) => {
             error: "Invalid starting event ID"
         });
     }
+
+    if (!claimStreamSlot(req, res)) {
+        return res.status(429).json({
+            error: "Too many replays open. Close one and try again."
+        });
+    }
+
+    // Aborted as soon as the viewer leaves, which also ends a pending wait
+    const stop = new AbortController();
+    res.on("close", () => stop.abort());
 
     try {
         const missionResult = await pool.query(
@@ -118,6 +158,9 @@ router.get("/", async (req, res) => {
             startIndex = index;
         }
 
+        // The viewer may have left while the queries ran
+        if (stop.signal.aborted) return;
+
         // All validation is complete. Start SSE.
         res.setHeader("Content-Type", "text/event-stream");
         res.setHeader("Cache-Control", "no-cache, no-transform");
@@ -126,17 +169,11 @@ router.get("/", async (req, res) => {
 
         res.flushHeaders();
 
-        let disconnected = false;
-
-        res.on("close", () => {
-            disconnected = true;
-        });
-
         let previousTimestamp = null;
         let finished = false;
 
         for (let i = startIndex; i < replayEvents.length; i++) {
-            if (disconnected) break;
+            if (stop.signal.aborted) break;
 
             const event = replayEvents[i];
 
@@ -150,11 +187,11 @@ router.get("/", async (req, res) => {
                 );
 
                 if (delay > 0) {
-                    await sleep(delay);
+                    await sleep(delay, undefined, { signal: stop.signal });
                 }
             }
 
-            if (disconnected) break;
+            if (stop.signal.aborted) break;
 
             sendEvent(res, event);
 
@@ -191,7 +228,7 @@ router.get("/", async (req, res) => {
             }
         }
 
-        if (!disconnected) {
+        if (!stop.signal.aborted) {
             sendEvent(res, {
                 mission_id: missionId,
                 reason: finished
@@ -203,6 +240,9 @@ router.get("/", async (req, res) => {
         }
 
     } catch (error) {
+        // The viewer left mid-wait; the response is already closed.
+        if (error.name === "AbortError") return;
+
         console.error("Replay error:", error);
 
         if (!res.headersSent) {
