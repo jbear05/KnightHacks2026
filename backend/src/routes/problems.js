@@ -11,8 +11,6 @@ const validDecisions = new Set([
 ]);
 
 const MAX_NOTES_LENGTH = 2000;
-// The app only shows the latest decision (see the problems view)
-const DECISIONS_KEPT_PER_PROBLEM = 20;
 
 // Every decision is a new row in the database, so each visitor gets 60 per 15 minutes.
 const decisionLimit = rateLimit({
@@ -62,23 +60,6 @@ router.post("/:id/decision", decisionLimit, async (req, res) => {
                 error: "Problem not found"
             });
         }
-
-        // Keep a short history per problem so repeated decisions can't grow
-        // the table without end. Same order as the problems view.
-        await pool.query(
-            `
-            DELETE FROM operator_decisions
-            WHERE anomaly_id = $1
-              AND id NOT IN (
-                SELECT id
-                FROM operator_decisions
-                WHERE anomaly_id = $1
-                ORDER BY created_at DESC, id DESC
-                LIMIT $2
-              )
-            `,
-            [id, DECISIONS_KEPT_PER_PROBLEM]
-        );
 
         // The problems view automatically selects
         // the latest operator decision.

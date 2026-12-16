@@ -67,11 +67,6 @@ describe("POST /api/problems/:id/decision", () => {
     expect(query).not.toHaveBeenCalled();
   });
 
-  it("keeps only the latest 20 decisions per problem", async () => {
-    await decide({ decision: "watch" }, nextIp());
-    const prune = query.mock.calls.find(([sql]) => /DELETE FROM operator_decisions/.test(sql));
-    expect(prune?.[1]).toEqual(["A1", 20]);
-  });
 
   it("allows 60 decisions per 15 minutes from one address, then answers 429", async () => {
     const ip = nextIp();
@@ -93,6 +88,18 @@ describe("every /api route", () => {
     const ip = nextIp();
     for (let i = 0; i < 300; i++) expect((await get("/api/health", ip)).status).toBe(200);
     expect((await get("/api/health", ip)).status).toBe(429);
+  });
+
+  it("counts requests before reading their body, so broken JSON counts too", async () => {
+    const ip = nextIp();
+    const broken = () =>
+      fetch(`${base}/api/problems/A1/decision`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": ip },
+        body: "{",
+      });
+    for (let i = 0; i < 300; i++) expect((await broken()).status).toBe(400);
+    expect((await broken()).status).toBe(429);
   });
 });
 
