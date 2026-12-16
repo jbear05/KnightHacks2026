@@ -11,6 +11,9 @@ const validDecisions = new Set([
 ]);
 
 const MAX_NOTES_LENGTH = 2000;
+// Every decision is kept, so growth is bounded per problem: however many
+// addresses send them, at most this many new rows per problem a day
+const MAX_DECISIONS_PER_PROBLEM_PER_DAY = 50;
 
 // Every decision is a new row in the database, so each visitor gets 60 per 15 minutes.
 const decisionLimit = rateLimit({
@@ -39,6 +42,22 @@ router.post("/:id/decision", decisionLimit, async (req, res) => {
         ) {
             return res.status(400).json({
                 error: `Notes must be text of at most ${MAX_NOTES_LENGTH} characters`
+            });
+        }
+
+        const today = await pool.query(
+            `
+            SELECT count(*)::int AS n
+            FROM operator_decisions
+            WHERE anomaly_id = $1
+              AND created_at > now() - interval '1 day'
+            `,
+            [id]
+        );
+
+        if (today.rows[0]?.n >= MAX_DECISIONS_PER_PROBLEM_PER_DAY) {
+            return res.status(429).json({
+                error: `This problem already has ${MAX_DECISIONS_PER_PROBLEM_PER_DAY} decisions today. Try again tomorrow.`
             });
         }
 

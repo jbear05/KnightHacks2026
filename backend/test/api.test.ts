@@ -67,12 +67,30 @@ describe("POST /api/problems/:id/decision", () => {
     expect(query).not.toHaveBeenCalled();
   });
 
-
   it("allows 60 decisions per 15 minutes from one address, then answers 429", async () => {
     const ip = nextIp();
     for (let i = 0; i < 60; i++) expect((await decide({ decision: "watch" }, ip)).status).toBe(200);
     expect((await decide({ decision: "watch" }, ip)).status).toBe(429);
     expect((await decide({ decision: "watch" }, nextIp())).status).toBe(200);
+  });
+
+  // Full history is kept, so growth is bounded per problem instead: from any
+  // number of addresses, at most 50 new decisions per problem a day
+  it("refuses a 51st decision on one problem in a day, without inserting", async () => {
+    query.mockImplementation(async (sql: string) =>
+      sql.includes("count(*)") ? { rows: [{ n: 50 }] } : { rowCount: 1, rows: [{ anomaly_id: "A1" }] },
+    );
+    const res = await decide({ decision: "watch" }, nextIp());
+    expect(res.status).toBe(429);
+    expect(query.mock.calls.some(([sql]) => sql.includes("INSERT"))).toBe(false);
+  });
+
+  it("accepts a decision on a problem with fewer than 50 today", async () => {
+    query.mockImplementation(async (sql: string) =>
+      sql.includes("count(*)") ? { rows: [{ n: 49 }] } : { rowCount: 1, rows: [{ anomaly_id: "A1" }] },
+    );
+    expect((await decide({ decision: "watch" }, nextIp())).status).toBe(200);
+    expect(query.mock.calls.some(([sql]) => sql.includes("INSERT"))).toBe(true);
   });
 
   it("can't be reset by adding a made-up address in front of X-Forwarded-For", async () => {
